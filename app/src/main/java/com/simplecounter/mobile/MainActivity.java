@@ -2,7 +2,6 @@ package com.simplecounter.mobile;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.DatePickerDialog;
 import android.appwidget.AppWidgetManager;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
@@ -24,12 +23,16 @@ import android.os.Handler;
 import android.os.Looper;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.AbsListView;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -52,7 +55,6 @@ import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -77,8 +79,8 @@ public final class MainActivity extends Activity {
     private static final int SAVE_CSV = 10;
     private static final int MAX_CATEGORIES = 16;
     private static final int MAX_NAME = 32;
-    private static final DateTimeFormatter SHORT_DAY = DateTimeFormatter.ofPattern("yyyy年M月d日", Locale.CHINA);
-    private static final DateTimeFormatter WEEKDAY = DateTimeFormatter.ofPattern("EEEE", Locale.CHINA);
+    private static final int MAX_NOTE = 500;
+    private static final String HISTORY_UNIT = "history_unit";
 
     private enum Screen { HOME, HISTORY, EDITOR }
 
@@ -87,8 +89,7 @@ public final class MainActivity extends Activity {
     private CounterStore.Project project;
     private LocalDate today;
     private Screen screen = Screen.HOME;
-    private LocalDate historyDay;
-    private boolean historyFollowsToday;
+    private CounterStore.HistoryUnit historyUnit;
     private int homeScrollY;
     private ScrollView homeScroll;
     private ListView historyList;
@@ -127,6 +128,7 @@ public final class MainActivity extends Activity {
         }
         store = new CounterStore(this);
         prefs = CounterStore.preferences(this);
+        historyUnit = CounterStore.HistoryUnit.valueOf(prefs.getString(HISTORY_UNIT, CounterStore.HistoryUnit.DAY.name()));
         today = LocalDate.now();
         store.purgeRevocations(today);
         project = store.selectedProject(prefs);
@@ -136,8 +138,6 @@ public final class MainActivity extends Activity {
             pendingSaveProject = state.getLong("save_project");
         }
         if (screen == Screen.HISTORY) {
-            historyFollowsToday = state.getBoolean("follow_today");
-            historyDay = historyFollowsToday ? today : LocalDate.parse(state.getString("history_day"));
             showHistory(state.getInt("history_position"), state.getInt("history_offset"));
         } else if (screen == Screen.EDITOR) {
             ArrayList<CounterStore.Category> categories = new ArrayList<>();
@@ -194,8 +194,6 @@ public final class MainActivity extends Activity {
         state.putInt("home_scroll", screen == Screen.HOME ? homeScroll.getScrollY() : homeScrollY);
         state.putLong("save_project", pendingSaveProject);
         if (screen == Screen.HISTORY) {
-            state.putString("history_day", historyDay.toString());
-            state.putBoolean("follow_today", historyFollowsToday);
             state.putInt("history_position", historyList.getFirstVisiblePosition());
             View first = historyList.getChildAt(0);
             state.putInt("history_offset", first == null ? 0 : first.getTop());
@@ -242,10 +240,7 @@ public final class MainActivity extends Activity {
         if (screen == Screen.HOME) {
             refreshTotals();
         } else if (screen == Screen.HISTORY) {
-            if (historyFollowsToday) {
-                historyDay = today;
-            }
-            showHistory(0, 0);
+            reloadHistory();
         }
     }
 
@@ -258,9 +253,7 @@ public final class MainActivity extends Activity {
         if (screen == Screen.HOME) {
             refreshTotals();
         } else if (screen == Screen.HISTORY && historyList.isLaidOut()) {
-            int position = historyList.getFirstVisiblePosition();
-            View first = historyList.getChildAt(0);
-            showHistory(position, first == null ? 0 : first.getTop());
+            reloadHistory();
         }
     }
 
@@ -360,8 +353,6 @@ public final class MainActivity extends Activity {
         LinearLayout bottom = bottomBar();
         addBarButton(bottom, "查看明细", false, view -> {
             homeScrollY = homeScroll.getScrollY();
-            historyDay = LocalDate.now();
-            historyFollowsToday = true;
             showHistory(0, 0);
         });
         addBarButton(bottom, "导出记录", true, view -> chooseExport());
@@ -474,168 +465,300 @@ public final class MainActivity extends Activity {
     private void showHistory(int position, int offset) {
         screen = Screen.HISTORY;
         prepareScreen();
-        pageHeader("计数明细");
+        pageHeader("记录明细");
 
         LinearLayout controls = column();
-        pad(controls, 20, 0, 20, 8);
-        TextView owner = label(project.name, 15, MUTED, true);
-        owner.setMaxLines(1);
+        pad(controls, 20, 0, 20, 10);
+        TextView owner = label(project.name, 14, MUTED, true);
+        owner.setSingleLine(true);
         owner.setEllipsize(TextUtils.TruncateAt.END);
         controls.addView(owner);
-        LinearLayout dateRow = row();
-        LinearLayout.LayoutParams dateParams = new LinearLayout.LayoutParams(-1, -2);
-        dateParams.topMargin = dp(10);
-        controls.addView(dateRow, dateParams);
-        Button older = action("‹", PRIMARY, SURFACE);
-        Button newer = action("›", PRIMARY, SURFACE);
-        older.setTextSize(24);
-        newer.setTextSize(24);
-        older.setContentDescription("上一有记录的日期");
-        newer.setContentDescription("下一有记录的日期");
-        dateRow.addView(older, new LinearLayout.LayoutParams(dp(47), dp(50)));
-        Button current = action(historyDay.format(SHORT_DAY) + "  ▾", INK, SURFACE);
-        current.setContentDescription("选择日期，当前为" + historyDay.format(SHORT_DAY));
-        LinearLayout.LayoutParams dateWidth = new LinearLayout.LayoutParams(0, dp(50), 1);
-        dateWidth.setMarginStart(dp(8));
-        dateWidth.setMarginEnd(dp(8));
-        dateRow.addView(current, dateWidth);
-        dateRow.addView(newer, new LinearLayout.LayoutParams(dp(47), dp(50)));
-        LocalDate previous = store.adjacentDay(project.id, historyDay, today, true);
-        LocalDate next = store.adjacentDay(project.id, historyDay, today, false);
-        older.setEnabled(previous != null);
-        newer.setEnabled(next != null);
-        older.setOnClickListener(view -> selectHistoryDay(previous));
-        newer.setOnClickListener(view -> selectHistoryDay(next));
-        current.setOnClickListener(view -> {
-            DatePickerDialog picker = new DatePickerDialog(this, (datePicker, year, month, day) ->
-                    selectHistoryDay(LocalDate.of(year, month + 1, day)), historyDay.getYear(),
-                    historyDay.getMonthValue() - 1, historyDay.getDayOfMonth());
-            picker.setButton(DatePickerDialog.BUTTON_NEUTRAL, "回到今天",
-                    (dialog, which) -> selectHistoryDay(LocalDate.now()));
-            picker.show();
-        });
-
-        List<CounterStore.Entry> entries = store.entries(project.id, historyDay, today);
-        int valid = 0;
-        for (CounterStore.Entry entry : entries) {
-            if (!entry.revoked) {
-                valid++;
+        LinearLayout tabs = row();
+        pad(tabs, 0, 7, 0, 0);
+        for (CounterStore.HistoryUnit unit : CounterStore.HistoryUnit.values()) {
+            boolean selected = unit == historyUnit;
+            Button tab = action(unit.title, selected ? Color.WHITE : PRIMARY, selected ? PRIMARY : SURFACE);
+            tab.setSelected(selected);
+            LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(0, dp(45), 1);
+            if (tabs.getChildCount() > 0) {
+                size.setMarginStart(dp(7));
             }
+            tabs.addView(tab, size);
+            tab.setOnClickListener(view -> {
+                if (historyUnit != unit) {
+                    historyUnit = unit;
+                    prefs.edit().putString(HISTORY_UNIT, unit.name()).apply();
+                    showHistory(0, 0);
+                }
+            });
         }
-        TextView summary = label(historyDay.format(WEEKDAY) + " · " + valid + " 条有效记录", 14, MUTED, false);
-        LinearLayout.LayoutParams summaryParams = new LinearLayout.LayoutParams(-1, -2);
-        summaryParams.topMargin = dp(12);
-        controls.addView(summary, summaryParams);
+        controls.addView(tabs);
         content.addView(controls);
 
-        FrameLayout results = new FrameLayout(this);
-        content.addView(results, new LinearLayout.LayoutParams(-1, 0, 1));
-        historyList = new ListView(this);
-        pad(historyList, 20, 2, 20, 12);
-        historyList.setClipToPadding(false);
-        historyList.setDivider(null);
-        historyList.setCacheColorHint(Color.TRANSPARENT);
-        historyList.setAdapter(new EntryAdapter(entries));
-        results.addView(historyList, new FrameLayout.LayoutParams(-1, -1));
-        TextView empty = label("这一天还没有计数", 17, MUTED, false);
-        empty.setGravity(Gravity.CENTER);
-        results.addView(empty, new FrameLayout.LayoutParams(-1, -1));
-        historyList.setEmptyView(empty);
-        historyList.setSelectionFromTop(position, offset);
-    }
-
-    private void selectHistoryDay(LocalDate day) {
-        if (day == null) {
-            return;
+        HistoryData data = new HistoryData(store, project.id, historyUnit, today, position);
+        ListView list = new ListView(this);
+        pad(list, 20, 0, 20, 14);
+        list.setClipToPadding(false);
+        list.setDivider(null);
+        list.setCacheColorHint(Color.TRANSPARENT);
+        list.addHeaderView(historyChart(data.trend()), null, false);
+        if (data.size() == 0) {
+            TextView empty = label("暂无记录", 15, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            pad(empty, 0, 32, 0, 24);
+            list.addFooterView(empty, null, false);
         }
-        historyDay = day;
-        historyFollowsToday = day.equals(today);
-        showHistory(0, 0);
+        HistoryAdapter adapter = new HistoryAdapter(data);
+        list.setAdapter(adapter);
+        if (data.hasOlder()) {
+            list.setOnScrollListener(new AbsListView.OnScrollListener() {
+                private boolean queued;
+
+                @Override
+                public void onScrollStateChanged(AbsListView view, int scrollState) {}
+
+                @Override
+                public void onScroll(AbsListView view, int first, int visible, int total) {
+                    if (queued || !data.hasOlder() || visible == 0 || first + visible < total - 10) {
+                        return;
+                    }
+                    queued = true;
+                    list.post(() -> {
+                        queued = false;
+                        if (screen == Screen.HISTORY && historyList == list && data.hasOlder()) {
+                            data.loadOlder(HistoryData.PAGE_SIZE);
+                            adapter.notifyDataSetChanged();
+                        }
+                    });
+                }
+            });
+        }
+        historyList = list;
+        content.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        list.setSelectionFromTop(Math.min(position, list.getCount() - 1), offset);
     }
 
-    private final class EntryAdapter extends BaseAdapter {
-        private final List<CounterStore.Entry> entries;
+    private View historyChart(HistoryData.Trend trend) {
+        LinearLayout card = column();
+        card.setBackground(shape(SURFACE, 17, BORDER));
+        pad(card, 11, 10, 11, 10);
+        TextView title = label(trend.title, 16, INK, true);
+        pad(title, 3, 0, 0, 0);
+        card.addView(title);
+        HistoryChart chart = new HistoryChart(this, trend);
+        card.addView(chart, new LinearLayout.LayoutParams(-1, dp(153)));
 
-        EntryAdapter(List<CounterStore.Entry> entries) {
-            this.entries = entries;
+        SpannableStringBuilder markers = new SpannableStringBuilder();
+        for (HistoryData.Series series : trend.series) {
+            if (markers.length() > 0) {
+                markers.append("   ");
+            }
+            int start = markers.length();
+            markers.append("●");
+            markers.setSpan(new ForegroundColorSpan(HistoryChart.seriesColor(series.colorIndex)),
+                    start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            markers.append(" ").append(series.name);
+        }
+        TextView legend = label("", 12, MUTED, false);
+        pad(legend, 3, 0, 3, 0);
+        legend.setText(markers);
+        card.addView(legend);
+        return card;
+    }
+
+    private void reloadHistory() {
+        View first = historyList.getChildAt(0);
+        showHistory(historyList.getFirstVisiblePosition(), first == null ? 0 : first.getTop());
+    }
+
+    private void editNote(CounterStore.Entry entry) {
+        EditText note = new EditText(this);
+        note.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        note.setGravity(Gravity.TOP | Gravity.START);
+        note.setMinLines(2);
+        note.setMaxLines(5);
+        note.setFilters(new InputFilter[] {new InputFilter.LengthFilter(MAX_NOTE)});
+        note.setHint("输入备注");
+        note.setText(entry.note);
+        note.setSelection(note.length());
+        LinearLayout form = column();
+        pad(form, 20, 2, 20, 4);
+        form.addView(note, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("备注")
+                .setView(form)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("保存", null)
+                .show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            try {
+                if (!store.setNote(project.id, entry.id, note.getText().toString().trim())) {
+                    toast("这条记录已撤销");
+                }
+                dialog.dismiss();
+                reloadHistory();
+            } catch (SQLiteException exception) {
+                toast("备注未保存，请重试");
+            }
+        });
+        focusField(note);
+    }
+
+    private void changeEntryRevocation(CounterStore.Entry entry) {
+        try {
+            LocalDate now = LocalDate.now();
+            boolean changed = entry.revoked
+                    ? store.restore(project.id, entry.id, now) : store.revoke(project.id, entry.id, now);
+            if (changed) {
+                CounterWidget.refresh(this);
+            }
+            refreshVisibleRecords();
+        } catch (SQLiteException exception) {
+            toast(entry.revoked ? "恢复失败，请重试" : "撤销失败，请重试");
+        }
+    }
+
+    private final class HistoryAdapter extends BaseAdapter {
+        private final HistoryData data;
+
+        HistoryAdapter(HistoryData data) {
+            this.data = data;
         }
 
         @Override
         public int getCount() {
-            return entries.size();
+            return data.size();
         }
 
         @Override
-        public CounterStore.Entry getItem(int position) {
-            return entries.get(position);
+        public HistoryData.Row getItem(int position) {
+            return data.get(position);
         }
 
         @Override
         public long getItemId(int position) {
-            return getItem(position).id;
+            return position;
         }
 
         @Override
-        public boolean hasStableIds() {
-            return true;
+        public int getViewTypeCount() {
+            return HistoryData.Kind.values().length;
+        }
+
+        @Override
+        public int getItemViewType(int position) {
+            return getItem(position).kind.ordinal();
         }
 
         @Override
         public View getView(int position, View recycled, ViewGroup parent) {
-            FrameLayout wrapper;
-            EntryRow views;
-            if (recycled == null) {
-                wrapper = new FrameLayout(MainActivity.this);
-                pad(wrapper, 0, 0, 0, 8);
-                views = new EntryRow();
-                wrapper.addView(views.container, new FrameLayout.LayoutParams(-1, -2));
-                wrapper.setTag(views);
-            } else {
-                wrapper = (FrameLayout) recycled;
-                views = (EntryRow) wrapper.getTag();
+            HistoryData.Row item = getItem(position);
+            if (item.kind == HistoryData.Kind.ENTRY) {
+                EntryRow views = recycled == null ? new EntryRow() : (EntryRow) recycled.getTag();
+                views.setEntry(item.title, item.entry, data.hasMultipleCategories());
+                return views.wrapper;
             }
-            CounterStore.Entry entry = getItem(position);
-            views.container.setBackground(shape(entry.revoked ? REVOKED : SURFACE, 14, BORDER));
-            views.name.setText(entry.category);
-            views.name.setTextColor(entry.revoked ? DISABLED : INK);
-            views.time.setText(entry.time + (entry.revoked ? " · 已撤销" : ""));
-            views.time.setTextColor(entry.revoked ? DISABLED : MUTED);
-            views.revoke.setVisibility(entry.revoked ? View.GONE : View.VISIBLE);
-            views.revoke.setContentDescription("撤销" + entry.time + "的" + entry.category);
-            views.revoke.setOnClickListener(view -> {
-                int firstPosition = historyList.getFirstVisiblePosition();
-                View first = historyList.getChildAt(0);
-                int top = first == null ? 0 : first.getTop();
-                try {
-                    if (store.revoke(project.id, entry.id, LocalDate.now())) {
-                        CounterWidget.refresh(MainActivity.this);
-                    }
-                    showHistory(firstPosition, top);
-                } catch (SQLiteException exception) {
-                    toast("撤销失败，请重试");
-                }
-            });
-            return wrapper;
+            SummaryRow views = recycled == null
+                    ? new SummaryRow(item.kind == HistoryData.Kind.SECTION) : (SummaryRow) recycled.getTag();
+            views.title.setText(item.title);
+            views.totals.setText(item.totals);
+            return views.container;
+        }
+    }
+
+    private final class SummaryRow {
+        final LinearLayout container;
+        final TextView title;
+        final TextView totals = label("", 13, MUTED, false);
+
+        SummaryRow(boolean section) {
+            container = section ? column() : row();
+            container.setTag(this);
+            if (section) {
+                pad(container, 0, 15, 0, 7);
+                title = label("", 17, INK, true);
+                container.addView(title);
+                container.addView(totals);
+                View rule = new View(MainActivity.this);
+                rule.setBackgroundColor(BORDER);
+                LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, dp(1));
+                gap.topMargin = dp(6);
+                container.addView(rule, gap);
+            } else {
+                pad(container, 8, 5, 8, 5);
+                container.setGravity(Gravity.CENTER_VERTICAL);
+                title = label("", 14, INK, true);
+                container.addView(title, new LinearLayout.LayoutParams(dp(42), -2));
+                container.addView(totals, new LinearLayout.LayoutParams(0, -2, 1));
+            }
         }
     }
 
     private final class EntryRow {
+        final FrameLayout wrapper = new FrameLayout(MainActivity.this);
         final LinearLayout container = row();
-        final TextView name = label("", 16, INK, true);
-        final TextView time = label("", 14, MUTED, false);
-        final Button revoke = action("撤销", DANGER, 0xFFFFF0F2);
+        final TextView time = label("", 14, INK, true);
+        final TextView category = label("", 12, MUTED, false);
+        final TextView add = label("+1", 15, PRIMARY, true);
+        final TextView note = label("", 14, MUTED, false);
+        final Button undo = action("撤销", DANGER, 0xFFFFF0F2);
+        final Button restore = action("恢复", PRIMARY, SOFT);
 
         EntryRow() {
+            wrapper.setTag(this);
+            wrapper.setLayoutParams(new AbsListView.LayoutParams(-1, dp(65)));
+            pad(wrapper, 0, 0, 0, 5);
+            wrapper.addView(container, new FrameLayout.LayoutParams(-1, -1));
             container.setGravity(Gravity.CENTER_VERTICAL);
-            pad(container, 14, 8, 10, 8);
+            pad(container, 11, 0, 7, 0);
+
             LinearLayout details = column();
-            pad(details, 0, 0, 8, 0);
-            name.setMaxLines(2);
-            name.setEllipsize(TextUtils.TruncateAt.END);
-            details.addView(name, new LinearLayout.LayoutParams(-1, -2));
+            category.setSingleLine(true);
+            category.setEllipsize(TextUtils.TruncateAt.END);
+            time.setSingleLine(true);
+            time.setFontFeatureSettings("tnum");
             details.addView(time);
-            container.addView(details, new LinearLayout.LayoutParams(0, -2, 1));
-            container.addView(revoke, new LinearLayout.LayoutParams(-2, dp(48)));
+            details.addView(category, new LinearLayout.LayoutParams(-1, -2));
+            container.addView(details, new LinearLayout.LayoutParams(dp(78), -2));
+            add.setGravity(Gravity.CENTER_VERTICAL);
+            container.addView(add, new LinearLayout.LayoutParams(dp(27), -1));
+
+            note.setGravity(Gravity.CENTER_VERTICAL);
+            note.setSingleLine(true);
+            note.setEllipsize(TextUtils.TruncateAt.END);
+            pad(note, 3, 0, 6, 0);
+            container.addView(note, new LinearLayout.LayoutParams(0, -1, 1));
+
+            FrameLayout actions = new FrameLayout(MainActivity.this);
+            container.addView(actions, new LinearLayout.LayoutParams(dp(53), dp(42)));
+            undo.setTextSize(13);
+            actions.addView(undo, new FrameLayout.LayoutParams(-1, -1));
+            restore.setTextSize(13);
+            actions.addView(restore, new FrameLayout.LayoutParams(-1, -1));
+        }
+
+        void setEntry(String name, CounterStore.Entry entry, boolean showCategory) {
+            container.setBackground(shape(entry.revoked ? REVOKED : SURFACE, 12, BORDER));
+            time.setText(entry.time);
+            category.setText(name);
+            category.setVisibility(showCategory ? View.VISIBLE : View.GONE);
+            time.setTextColor(entry.revoked ? DISABLED : INK);
+            category.setTextColor(entry.revoked ? DISABLED : MUTED);
+            add.setTextColor(entry.revoked ? DISABLED : PRIMARY);
+
+            String preview = entry.note.isEmpty() && !entry.revoked ? "备注" : entry.note;
+            note.setText(preview);
+            note.setTextColor(entry.revoked || entry.note.isEmpty() ? DISABLED : INK);
+            note.setOnClickListener(entry.revoked ? null : view -> editNote(entry));
+            note.setClickable(!entry.revoked);
+            note.setContentDescription(entry.revoked ? null : entry.note.isEmpty() ? "添加备注" : "编辑备注，" + entry.note);
+
+            undo.setVisibility(entry.revoked ? View.INVISIBLE : View.VISIBLE);
+            restore.setVisibility(entry.revoked ? View.VISIBLE : View.GONE);
+            undo.setContentDescription("撤销" + entry.time + "的" + name);
+            restore.setContentDescription("恢复" + entry.time + "的" + name);
+            undo.setOnClickListener(view -> changeEntryRevocation(entry));
+            restore.setOnClickListener(view -> changeEntryRevocation(entry));
         }
     }
 

@@ -16,6 +16,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -26,6 +27,19 @@ final class CounterStore extends SQLiteOpenHelper {
     static final String SELECTED_PROJECT = "selected_project";
     private static final long DEFAULT_PROJECT = 1;
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
+    private static final int DATABASE_VERSION = 2;
+
+    enum HistoryUnit {
+        DAY("日视图", 10), MONTH("月视图", 7), YEAR("年视图", 4);
+
+        final String title;
+        final int keyLength;
+
+        HistoryUnit(String title, int keyLength) {
+            this.title = title;
+            this.keyLength = keyLength;
+        }
+    }
 
     enum Period {
         DAY("今天"), MONTH("本月"), ALL("长期");
@@ -61,20 +75,24 @@ final class CounterStore extends SQLiteOpenHelper {
 
     static final class Entry {
         final long id;
-        final String category;
+        final long categoryId;
+        final LocalDate day;
         final String time;
         final boolean revoked;
+        final String note;
 
-        Entry(long id, String category, String time, boolean revoked) {
+        Entry(long id, long categoryId, LocalDate day, String time, boolean revoked, String note) {
             this.id = id;
-            this.category = category;
+            this.categoryId = categoryId;
+            this.day = day;
             this.time = time;
             this.revoked = revoked;
+            this.note = note;
         }
     }
 
     CounterStore(Context context) {
-        super(context.getApplicationContext(), "counter.db", null, 1);
+        super(context.getApplicationContext(), "counter.db", null, DATABASE_VERSION);
         setWriteAheadLoggingEnabled(true);
     }
 
@@ -97,7 +115,7 @@ final class CounterStore extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE entries (id INTEGER PRIMARY KEY,"
                 + " project_id INTEGER NOT NULL REFERENCES projects(id),"
                 + " category_id INTEGER NOT NULL REFERENCES categories(id),"
-                + " day TEXT NOT NULL, time TEXT NOT NULL, revoked_day TEXT)");
+                + " day TEXT NOT NULL, time TEXT NOT NULL, revoked_day TEXT, note TEXT NOT NULL DEFAULT '')");
         db.execSQL("CREATE INDEX categories_by_project ON categories(project_id, active, position)");
         db.execSQL("CREATE INDEX entries_by_project_day ON entries(project_id, day, time, id)");
         db.execSQL("CREATE INDEX entries_by_revocation ON entries(revoked_day)"
@@ -108,7 +126,19 @@ final class CounterStore extends SQLiteOpenHelper {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        throw new IllegalStateException("Unknown database upgrade");
+        if (oldVersion == 1 && newVersion == 2) {
+            try (Cursor columns = db.rawQuery("PRAGMA table_info(entries)", null)) {
+                int name = columns.getColumnIndexOrThrow("name");
+                while (columns.moveToNext()) {
+                    if ("note".equals(columns.getString(name))) {
+                        return;
+                    }
+                }
+            }
+            db.execSQL("ALTER TABLE entries ADD COLUMN note TEXT NOT NULL DEFAULT ''");
+        } else {
+            throw new IllegalStateException("Unknown database upgrade");
+        }
     }
 
     List<Project> projects() {
@@ -250,55 +280,100 @@ final class CounterStore extends SQLiteOpenHelper {
                 new String[] {Long.toString(projectId), Long.toString(entryId)}) == 1;
     }
 
+    boolean restore(long projectId, long entryId, LocalDate today) {
+        ContentValues values = new ContentValues();
+        values.putNull("revoked_day");
+        return getWritableDatabase().update("entries", values,
+                "project_id = ? AND id = ? AND revoked_day >= ?",
+                new String[] {Long.toString(projectId), Long.toString(entryId), today.toString()}) == 1;
+    }
+
     void purgeRevocations(LocalDate today) {
         getWritableDatabase().delete("entries", "revoked_day < ?", new String[] {today.toString()});
     }
 
-    List<Entry> entries(long projectId, LocalDate day, LocalDate today) {
+    boolean setNote(long projectId, long entryId, String note) {
+        ContentValues values = new ContentValues();
+        values.put("note", note);
+        return getWritableDatabase().update("entries", values,
+                "project_id = ? AND id = ? AND revoked_day IS NULL",
+                new String[] {Long.toString(projectId), Long.toString(entryId)}) == 1;
+    }
+
+    List<Entry> historyEntries(long projectId, LocalDate today, Entry before, int limit) {
+        String query = "SELECT id, category_id, day, time, revoked_day, note FROM entries"
+                + " WHERE project_id = ? AND (revoked_day IS NULL OR revoked_day >= ?)";
+        List<String> args = new ArrayList<>();
+        args.add(Long.toString(projectId));
+        args.add(today.toString());
+        if (before != null) {
+            query += " AND day <= ? AND (day < ? OR time < ? OR (time = ? AND id < ?))";
+            args.add(before.day.toString());
+            args.add(before.day.toString());
+            args.add(before.time);
+            args.add(before.time);
+            args.add(Long.toString(before.id));
+        }
+        args.add(Integer.toString(limit));
         List<Entry> entries = new ArrayList<>();
         try (Cursor rows = getReadableDatabase().rawQuery(
-                "SELECT e.id, c.name, e.time, e.revoked_day FROM entries e"
-                        + " JOIN categories c ON e.category_id = c.id"
-                        + " WHERE e.project_id = ? AND e.day = ? AND (e.revoked_day IS NULL OR e.revoked_day >= ?)"
-                        + " ORDER BY e.time DESC, e.id DESC",
-                new String[] {Long.toString(projectId), day.toString(), today.toString()})) {
+                query + " ORDER BY day DESC, time DESC, id DESC LIMIT ?", args.toArray(new String[0]))) {
             while (rows.moveToNext()) {
-                entries.add(new Entry(rows.getLong(0), rows.getString(1), rows.getString(2), !rows.isNull(3)));
+                entries.add(new Entry(rows.getLong(0), rows.getLong(1), LocalDate.parse(rows.getString(2)),
+                        rows.getString(3), !rows.isNull(4), rows.getString(5)));
             }
         }
         return entries;
     }
 
-    LocalDate adjacentDay(long projectId, LocalDate day, LocalDate today, boolean older) {
-        String direction = older ? "< ? ORDER BY day DESC" : "> ? ORDER BY day ASC";
-        try (Cursor rows = getReadableDatabase().rawQuery(
-                "SELECT day FROM entries WHERE project_id = ?"
-                        + " AND (revoked_day IS NULL OR revoked_day >= ?) AND day " + direction + " LIMIT 1",
-                new String[] {Long.toString(projectId), today.toString(), day.toString()})) {
-            return rows.moveToFirst() ? LocalDate.parse(rows.getString(0)) : null;
+    Map<String, Map<Long, Long>> historyTotals(long projectId, HistoryUnit unit,
+                                               LocalDate first, LocalDate end) {
+        String key = "substr(day, 1, " + unit.keyLength + ")";
+        String query = "SELECT " + key + " AS bucket, category_id, COUNT(*) FROM entries"
+                + " WHERE project_id = ? AND revoked_day IS NULL";
+        List<String> args = new ArrayList<>();
+        args.add(Long.toString(projectId));
+        if (first != null) {
+            query += " AND day >= ?";
+            args.add(first.toString());
         }
+        if (end != null) {
+            query += " AND day < ?";
+            args.add(end.toString());
+        }
+        Map<String, Map<Long, Long>> totals = new LinkedHashMap<>();
+        try (Cursor rows = getReadableDatabase().rawQuery(
+                query + " GROUP BY bucket, category_id ORDER BY bucket DESC", args.toArray(new String[0]))) {
+            while (rows.moveToNext()) {
+                totals.computeIfAbsent(rows.getString(0), bucket -> new HashMap<>())
+                        .put(rows.getLong(1), rows.getLong(2));
+            }
+        }
+        return totals;
     }
 
     void writeCsv(long projectId, Writer writer) throws IOException {
-        writer.write("\uFEFF项目,类别,日期,时间,增量\r\n");
+        writer.write("\uFEFF项目,类别,日期,时间,增量,备注\r\n");
         SQLiteDatabase db = getReadableDatabase();
         boolean all = projectId == ALL_PROJECTS;
         String projectFilter = all ? "" : " AND e.project_id = ?";
         String[] args = all ? null : new String[] {Long.toString(projectId)};
         db.beginTransactionNonExclusive();
         try (Cursor rows = db.rawQuery(
-                "SELECT p.name, c.name, e.day, e.time FROM entries e"
+                "SELECT p.name, c.name, e.day, e.time, e.note FROM entries e"
                         + " JOIN projects p ON e.project_id = p.id JOIN categories c ON e.category_id = c.id"
                         + " WHERE e.revoked_day IS NULL" + projectFilter + " ORDER BY e.day, e.time, e.id", args)) {
             while (rows.moveToNext()) {
-                writeName(writer, rows.getString(0));
+                writeCsvText(writer, rows.getString(0));
                 writer.write(',');
-                writeName(writer, rows.getString(1));
+                writeCsvText(writer, rows.getString(1));
                 writer.write(',');
                 writer.write(rows.getString(2));
                 writer.write(',');
                 writer.write(rows.getString(3));
-                writer.write(",1\r\n");
+                writer.write(",1,");
+                writeCsvText(writer, rows.getString(4));
+                writer.write("\r\n");
             }
             db.setTransactionSuccessful();
         } finally {
@@ -306,12 +381,16 @@ final class CounterStore extends SQLiteOpenHelper {
         }
     }
 
-    private void writeName(Writer writer, String name) throws IOException {
+    private void writeCsvText(Writer writer, String value) throws IOException {
         writer.write('"');
-        if (!name.isEmpty() && "=+-@＝＋－＠".indexOf(name.charAt(0)) >= 0) {
+        int first = 0;
+        while (first < value.length() && Character.isWhitespace(value.charAt(first))) {
+            first++;
+        }
+        if (first < value.length() && "=+-@＝＋－＠".indexOf(value.charAt(first)) >= 0) {
             writer.write('\'');
         }
-        writer.write(name.replace("\"", "\"\""));
+        writer.write(value.replace("\"", "\"\""));
         writer.write('"');
     }
 }
