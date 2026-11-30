@@ -4,6 +4,9 @@
     <string name="widget_initial_count" translatable="false">0</string>
     <string name="widget_add_one" translatable="false">+1</string>
     <string name="widget_count_action">%1$s，%2$s累计 %3$s，点按加一</string>
+    <string name="widget_compact_label">简单计数器 2 × 2</string>
+    <string name="widget_wide_label">简单计数器 2 × 4</string>
+    <string name="widget_large_label">简单计数器 4 × 4</string>
 
     <color name="widget_panel">#E8E4F5</color>
     <color name="widget_tile">#FFFFFF</color>

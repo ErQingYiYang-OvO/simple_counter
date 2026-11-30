@@ -282,7 +282,7 @@ public final class MainActivity extends Activity {
         Button widget = action("桌面组件", PRIMARY, SOFT);
         widget.setTextSize(13);
         title.addView(widget, new LinearLayout.LayoutParams(-2, dp(44)));
-        widget.setOnClickListener(view -> pinWidget());
+        widget.setOnClickListener(view -> chooseWidgetSize());
         content.addView(title);
 
         LinearLayout selector = row();
@@ -418,15 +418,29 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void pinWidget() {
+    private void chooseWidgetSize() {
+        CounterWidget.Size[] sizes = CounterWidget.Size.values();
+        String[] titles = new String[sizes.length];
+        for (int i = 0; i < sizes.length; i++) {
+            titles[i] = sizes[i].title;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("选择桌面组件尺寸")
+                .setItems(titles, (dialog, index) -> pinWidget(sizes[index]))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void pinWidget(CounterWidget.Size size) {
         AppWidgetManager manager = AppWidgetManager.getInstance(this);
         if (manager.isRequestPinAppWidgetSupported()
-                && manager.requestPinAppWidget(CounterWidget.component(this), null, null)) {
+                && manager.requestPinAppWidget(size.component(this), null, null)) {
             return;
         }
         new AlertDialog.Builder(this)
                 .setTitle("添加桌面组件")
-                .setMessage("长按手机桌面空白处，打开「小组件」或「窗口小工具」，找到「简单计数器」后添加。")
+                .setMessage("长按手机桌面空白处，打开「小组件」或「窗口小工具」，在「简单计数器」下选择 "
+                        + size.title + "。")
                 .setPositiveButton("知道了", null)
                 .show();
     }

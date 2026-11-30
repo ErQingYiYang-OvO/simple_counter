@@ -18,6 +18,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -25,7 +26,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
-public final class CounterWidget extends AppWidgetProvider {
+public class CounterWidget extends AppWidgetProvider {
     static final String ACTION_COUNTED = "com.simplecounter.mobile.widget.COUNTED";
     private static final String ACTION_INCREMENT = "com.simplecounter.mobile.widget.INCREMENT";
     private static final String ACTION_MIDNIGHT = "com.simplecounter.mobile.widget.MIDNIGHT";
@@ -37,8 +38,32 @@ public final class CounterWidget extends AppWidgetProvider {
             R.layout.widget_grid_1, R.layout.widget_grid_2, R.layout.widget_grid_3, R.layout.widget_grid_4
     };
 
-    static ComponentName component(Context context) {
-        return new ComponentName(context, CounterWidget.class);
+    public static final class Compact extends CounterWidget {}
+
+    public static final class Large extends CounterWidget {}
+
+    enum Size {
+        COMPACT("2 × 2", Compact.class),
+        WIDE("2 × 4（横向）", CounterWidget.class),
+        LARGE("4 × 4", Large.class);
+
+        final String title;
+        private final Class<? extends CounterWidget> provider;
+
+        Size(String title, Class<? extends CounterWidget> provider) {
+            this.title = title;
+            this.provider = provider;
+        }
+
+        ComponentName component(Context context) {
+            return new ComponentName(context, provider);
+        }
+    }
+
+    private static int[] installedWidgets(Context context, AppWidgetManager manager) {
+        return Arrays.stream(Size.values())
+                .flatMapToInt(size -> Arrays.stream(manager.getAppWidgetIds(size.component(context))))
+                .toArray();
     }
 
     static void refresh(Context context) {
@@ -73,18 +98,23 @@ public final class CounterWidget extends AppWidgetProvider {
 
     @Override
     public void onUpdate(Context context, AppWidgetManager manager, int[] widgetIds) {
-        runAsync(context, app -> updateAll(app, true));
+        runAsync(context, app -> update(app, manager, widgetIds, true));
     }
 
     @Override
     public void onAppWidgetOptionsChanged(Context context, AppWidgetManager manager,
                                           int widgetId, Bundle options) {
-        runAsync(context, app -> updateAll(app, false));
+        runAsync(context, app -> update(app, manager, new int[] {widgetId}, false));
     }
 
     @Override
     public void onDisabled(Context context) {
-        context.getSystemService(AlarmManager.class).cancel(midnightIntent(context));
+        runAsync(context, app -> {
+            AppWidgetManager manager = AppWidgetManager.getInstance(app);
+            if (installedWidgets(app, manager).length == 0) {
+                app.getSystemService(AlarmManager.class).cancel(midnightIntent(app));
+            }
+        });
     }
 
     private void runAsync(Context context, Consumer<Context> work) {
@@ -103,7 +133,7 @@ public final class CounterWidget extends AppWidgetProvider {
 
     private static void increment(Context app, Intent tap, LocalDateTime tappedAt) {
         AppWidgetManager manager = AppWidgetManager.getInstance(app);
-        int[] widgets = manager.getAppWidgetIds(component(app));
+        int[] widgets = installedWidgets(app, manager);
         int widgetId = tap.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, AppWidgetManager.INVALID_APPWIDGET_ID);
         boolean installed = false;
         for (int id : widgets) {
@@ -127,7 +157,10 @@ public final class CounterWidget extends AppWidgetProvider {
 
     private static void updateAll(Context app, boolean reschedule) {
         AppWidgetManager manager = AppWidgetManager.getInstance(app);
-        int[] widgets = manager.getAppWidgetIds(component(app));
+        update(app, manager, installedWidgets(app, manager), reschedule);
+    }
+
+    private static void update(Context app, AppWidgetManager manager, int[] widgets, boolean reschedule) {
         if (widgets.length == 0) {
             return;
         }
@@ -184,7 +217,7 @@ public final class CounterWidget extends AppWidgetProvider {
                 return new RemoteViews(layouts);
             }
         }
-        int width = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 190);
+        int width = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 109);
         return grid(app, widgetId, columns(width, snapshot.categories.size()), snapshot);
     }
 
