@@ -3,6 +3,7 @@ package com.simplecounter.mobile;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.DatePickerDialog;
+import android.appwidget.AppWidgetManager;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.Context;
@@ -107,10 +108,14 @@ public final class MainActivity extends Activity {
     private long pendingSaveProject;
     private boolean sharing;
 
-    private final BroadcastReceiver clockChange = new BroadcastReceiver() {
+    private final BroadcastReceiver dataChange = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            refreshCalendar();
+            if (CounterWidget.ACTION_COUNTED.equals(intent.getAction())) {
+                refreshVisibleRecords();
+            } else {
+                refreshCalendar();
+            }
         }
     };
 
@@ -121,10 +126,10 @@ public final class MainActivity extends Activity {
             getWindow().setDecorFitsSystemWindows(false);
         }
         store = new CounterStore(this);
-        prefs = getSharedPreferences("counter_settings", MODE_PRIVATE);
+        prefs = CounterStore.preferences(this);
         today = LocalDate.now();
         store.purgeRevocations(today);
-        loadProject(prefs.getLong("selected_project", 1));
+        project = store.selectedProject(prefs);
         if (state != null) {
             screen = Screen.valueOf(state.getString("screen", Screen.HOME.name()));
             homeScrollY = state.getInt("home_scroll");
@@ -154,12 +159,13 @@ public final class MainActivity extends Activity {
         IntentFilter filter = new IntentFilter(Intent.ACTION_DATE_CHANGED);
         filter.addAction(Intent.ACTION_TIME_CHANGED);
         filter.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+        filter.addAction(CounterWidget.ACTION_COUNTED);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(clockChange, filter, Context.RECEIVER_NOT_EXPORTED);
+            registerReceiver(dataChange, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
-            registerReceiver(clockChange, filter);
+            registerReceiver(dataChange, filter);
         }
-        refreshCalendar();
+        refreshVisibleRecords();
     }
 
     @Override
@@ -171,7 +177,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStop() {
         handler.removeCallbacks(midnight);
-        unregisterReceiver(clockChange);
+        unregisterReceiver(dataChange);
         super.onStop();
     }
 
@@ -232,6 +238,7 @@ public final class MainActivity extends Activity {
         }
         today = newDay;
         store.purgeRevocations(today);
+        CounterWidget.refresh(this);
         if (screen == Screen.HOME) {
             refreshTotals();
         } else if (screen == Screen.HISTORY) {
@@ -242,30 +249,40 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void loadProject(long id) {
-        List<CounterStore.Project> projects = store.projects();
-        project = projects.get(0);
-        for (CounterStore.Project candidate : projects) {
-            if (candidate.id == id) {
-                project = candidate;
-                break;
-            }
+    private void refreshVisibleRecords() {
+        LocalDate previousDay = today;
+        refreshCalendar();
+        if (!today.equals(previousDay)) {
+            return;
+        }
+        if (screen == Screen.HOME) {
+            refreshTotals();
+        } else if (screen == Screen.HISTORY && historyList.isLaidOut()) {
+            int position = historyList.getFirstVisiblePosition();
+            View first = historyList.getChildAt(0);
+            showHistory(position, first == null ? 0 : first.getTop());
         }
     }
 
     private void selectProject(long id) {
-        loadProject(id);
-        prefs.edit().putLong("selected_project", project.id).apply();
+        project = store.project(id);
+        prefs.edit().putLong(CounterStore.SELECTED_PROJECT, project.id).apply();
         homeScrollY = 0;
         showHome();
+        CounterWidget.refresh(this);
     }
 
     private void showHome() {
         screen = Screen.HOME;
         prepareScreen();
-        LinearLayout title = column();
+        LinearLayout title = row();
         pad(title, 20, 14, 20, 14);
-        title.addView(label("简单计数器", 28, INK, true));
+        title.setGravity(Gravity.CENTER_VERTICAL);
+        title.addView(label("简单计数器", 28, INK, true), new LinearLayout.LayoutParams(0, -2, 1));
+        Button widget = action("桌面组件", PRIMARY, SOFT);
+        widget.setTextSize(13);
+        title.addView(widget, new LinearLayout.LayoutParams(-2, dp(44)));
+        widget.setOnClickListener(view -> pinWidget());
         content.addView(title);
 
         LinearLayout selector = row();
@@ -303,8 +320,9 @@ public final class MainActivity extends Activity {
                 if (project.period != period) {
                     homeScrollY = homeScroll.getScrollY();
                     store.setPeriod(project.id, period);
-                    loadProject(project.id);
+                    project = store.project(project.id);
                     showHome();
+                    CounterWidget.refresh(this);
                 }
             });
         }
@@ -387,13 +405,30 @@ public final class MainActivity extends Activity {
             refreshCalendar();
         }
         try {
-            store.count(project.id, category.id, now);
+            if (!store.count(project.id, category.id, now)) {
+                refreshTotals();
+                return;
+            }
             long total = shownTotals.getOrDefault(category.id, 0L) + 1;
             shownTotals.put(category.id, total);
             countViews.get(category.id).setText(Long.toString(total));
+            CounterWidget.refresh(this);
         } catch (SQLiteException exception) {
             toast("计数未保存，请检查手机存储空间后重试");
         }
+    }
+
+    private void pinWidget() {
+        AppWidgetManager manager = AppWidgetManager.getInstance(this);
+        if (manager.isRequestPinAppWidgetSupported()
+                && manager.requestPinAppWidget(CounterWidget.component(this), null, null)) {
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("添加桌面组件")
+                .setMessage("长按手机桌面空白处，打开「小组件」或「窗口小工具」，找到「简单计数器」后添加。")
+                .setPositiveButton("知道了", null)
+                .show();
     }
 
     private void chooseProject() {
@@ -558,7 +593,9 @@ public final class MainActivity extends Activity {
                 View first = historyList.getChildAt(0);
                 int top = first == null ? 0 : first.getTop();
                 try {
-                    store.revoke(project.id, entry.id, LocalDate.now());
+                    if (store.revoke(project.id, entry.id, LocalDate.now())) {
+                        CounterWidget.refresh(MainActivity.this);
+                    }
                     showHistory(firstPosition, top);
                 } catch (SQLiteException exception) {
                     toast("撤销失败，请重试");

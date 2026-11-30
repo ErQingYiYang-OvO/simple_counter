@@ -43,6 +43,7 @@ $build = (New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot 'bu
 $work = (New-Item -ItemType Directory -Path (Join-Path $build ([guid]::NewGuid().ToString('N')))).FullName
 $classes = (New-Item -ItemType Directory -Path (Join-Path $work 'classes')).FullName
 $dex = (New-Item -ItemType Directory -Path (Join-Path $work 'dex')).FullName
+$generated = (New-Item -ItemType Directory -Path (Join-Path $work 'generated')).FullName
 $keys = (New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot '.signing')).FullName
 $keystore = Join-Path $keys 'counter.p12'
 $password = Join-Path $keys 'keystore.password'
@@ -58,7 +59,8 @@ try {
 
     Invoke-Tool $aapt @('compile', '--dir', (Join-Path $source 'res'), '-o', $compiled)
     Invoke-Tool $aapt @('link', '-I', $platform, '--manifest', (Join-Path $source 'AndroidManifest.xml'),
-        '-o', $unsigned, $compiled)
+        '--java', $generated, '-o', $unsigned, $compiled)
+    $javaSources += @(Get-ChildItem -LiteralPath $generated -Recurse -Filter '*.java' | ForEach-Object FullName)
     Invoke-Tool 'javac' (@('-source', '8', '-target', '8', '-Xlint:-options', '-encoding', 'UTF-8',
         '-bootclasspath', "$lambdaStubs;$platform", '-d', $classes) + $javaSources)
     Invoke-Tool 'jar' @('cf', $classJar, '-C', $classes, '.')

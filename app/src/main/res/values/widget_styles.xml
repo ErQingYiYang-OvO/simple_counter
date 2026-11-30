@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_default_name">计数</string>
+    <string name="widget_initial_count" translatable="false">0</string>
+    <string name="widget_add_one" translatable="false">+1</string>
+    <string name="widget_count_action">%1$s，%2$s累计 %3$s，点按加一</string>
+
+    <color name="widget_panel">#E8E4F5</color>
+    <color name="widget_tile">#FFFFFF</color>
+    <color name="widget_name">#534E68</color>
+    <color name="widget_count">#221D3A</color>
+    <color name="widget_add_fill">#ECE7FD</color>
+    <color name="widget_add_ink">#48359C</color>
+    <color name="widget_focus_top">#48389C</color>
+    <color name="widget_focus_bottom">#37307B</color>
+    <color name="widget_focus_name">#EFE9FF</color>
+    <color name="widget_focus_badge">#30FFFFFF</color>
+
+    <dimen name="widget_radius">22dp</dimen>
+
+    <style name="CounterWidgetPanel">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:background">@drawable/widget_panel</item>
+    </style>
+
+    <style name="CounterWidgetGrid">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">match_parent</item>
+        <item name="android:padding">6dp</item>
+        <item name="android:horizontalSpacing">6dp</item>
+        <item name="android:verticalSpacing">6dp</item>
+        <item name="android:stretchMode">columnWidth</item>
+        <item name="android:listSelector">@drawable/widget_grid_press</item>
+        <item name="android:drawSelectorOnTop">true</item>
+        <item name="android:scrollbars">vertical</item>
+    </style>
+</resources>

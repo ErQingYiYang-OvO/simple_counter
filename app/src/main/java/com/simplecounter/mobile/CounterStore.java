@@ -2,9 +2,11 @@ package com.simplecounter.mobile;
 
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
+import android.database.sqlite.SQLiteStatement;
 
 import java.io.IOException;
 import java.io.Writer;
@@ -21,6 +23,8 @@ import java.util.Set;
 
 final class CounterStore extends SQLiteOpenHelper {
     static final long ALL_PROJECTS = -1;
+    static final String SELECTED_PROJECT = "selected_project";
+    private static final long DEFAULT_PROJECT = 1;
     private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT);
 
     enum Period {
@@ -74,6 +78,10 @@ final class CounterStore extends SQLiteOpenHelper {
         setWriteAheadLoggingEnabled(true);
     }
 
+    static SharedPreferences preferences(Context context) {
+        return context.getSharedPreferences("counter_settings", Context.MODE_PRIVATE);
+    }
+
     @Override
     public void onConfigure(SQLiteDatabase db) {
         db.setForeignKeyConstraintsEnabled(true);
@@ -111,6 +119,20 @@ final class CounterStore extends SQLiteOpenHelper {
             }
         }
         return projects;
+    }
+
+    Project selectedProject(SharedPreferences preferences) {
+        return project(preferences.getLong(SELECTED_PROJECT, DEFAULT_PROJECT));
+    }
+
+    Project project(long id) {
+        List<Project> projects = projects();
+        for (Project candidate : projects) {
+            if (candidate.id == id) {
+                return candidate;
+            }
+        }
+        return projects.get(0);
     }
 
     List<Category> categories(long projectId, boolean active) {
@@ -180,13 +202,17 @@ final class CounterStore extends SQLiteOpenHelper {
         getWritableDatabase().update("projects", values, "id = ?", new String[] {Long.toString(projectId)});
     }
 
-    long count(long projectId, long categoryId, LocalDateTime now) {
-        ContentValues values = new ContentValues();
-        values.put("project_id", projectId);
-        values.put("category_id", categoryId);
-        values.put("day", now.toLocalDate().toString());
-        values.put("time", now.format(CLOCK));
-        return getWritableDatabase().insertOrThrow("entries", null, values);
+    boolean count(long projectId, long categoryId, LocalDateTime now) {
+        try (SQLiteStatement insert = getWritableDatabase().compileStatement(
+                "INSERT INTO entries (project_id, category_id, day, time)"
+                        + " SELECT project_id, id, ?, ? FROM categories"
+                        + " WHERE project_id = ? AND id = ? AND active = 1")) {
+            insert.bindString(1, now.toLocalDate().toString());
+            insert.bindString(2, now.format(CLOCK));
+            insert.bindLong(3, projectId);
+            insert.bindLong(4, categoryId);
+            return insert.executeInsert() != -1;
+        }
     }
 
     Map<Long, Long> totals(long projectId, Period period, LocalDate today) {
